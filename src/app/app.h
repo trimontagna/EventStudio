@@ -20,6 +20,7 @@
 #include "core/ptv_planner.h"
 #include "core/rate_history.h"
 #include "core/rate_meter.h"
+#include "core/sensor_log.h"
 #include "core/raw_file_writer.h"
 #include "core/slider_detent.h"
 #include "io/file_player.h"
@@ -77,6 +78,11 @@ private:
     bool recording() const;
     double recording_elapsed_s() const;
     std::filesystem::path record_target() const; // folder / name.raw, before making it unique
+
+    // ---- sensor logs while recording a camera (app.cpp): <recording>.lux, <recording>.temp
+    void open_sensor_logs(const std::filesystem::path &recording);
+    void poll_sensor_logs(bool force = false); // samples when the interval is due (force: now)
+    void close_sensor_logs();
 
     // ---- camera -> PC delay (app.cpp)
     void poll_latency();                 // every frame: delay warning, CSV log while recording
@@ -194,6 +200,13 @@ private:
     bool raw_recording_ = false;
     std::chrono::steady_clock::time_point record_start_;
     std::filesystem::path last_recording_;
+    // Sensor logs (live camera only), kept between sessions.
+    bool log_light_          = false;
+    bool log_temperature_    = false;
+    float light_interval_s_  = 0.5f;
+    float temp_interval_s_   = 5.f;
+    SensorLogFile light_log_, temp_log_;
+    std::chrono::steady_clock::time_point light_next_, temp_next_;
 
     // ---- settings kept between sessions
     bool camera_settings_dirty_       = false;

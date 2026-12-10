@@ -41,6 +41,7 @@ add_library(evs_core STATIC
     src/core/rate_history.cpp
     src/core/slider_detent.cpp
     src/core/camera_settings.cpp
+    src/core/sensor_log.cpp
 )
 target_include_directories(evs_core PUBLIC src)
 target_link_libraries(evs_core PUBLIC MetavisionSDK::base)
@@ -108,6 +109,7 @@ if(EVS_BUILD_TESTS)
         tests/rate_history_test.cpp
         tests/slider_detent_test.cpp
         tests/camera_settings_test.cpp
+        tests/sensor_log_test.cpp
         tests/evt_encoder_test.cpp
         tests/offline_processor_test.cpp
         tests/file_player_test.cpp

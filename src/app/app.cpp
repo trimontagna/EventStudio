@@ -309,6 +309,10 @@ void App::load_app_settings() {
     record_timed_      = file.get_bool("record_timed", record_timed_);
     record_duration_s_ = std::max(0.1f, file.get_int("record_duration_ms", 10'000) / 1000.f);
     step_us_           = std::max<timestamp>(1, file.get_int("step_us", step_us_));
+    log_light_         = file.get_bool("log_light", log_light_);
+    log_temperature_   = file.get_bool("log_temperature", log_temperature_);
+    light_interval_s_  = std::max(0.05f, file.get_int("light_interval_ms", 500) / 1000.f);
+    temp_interval_s_   = std::max(0.05f, file.get_int("temperature_interval_ms", 5'000) / 1000.f);
 }
 
 void App::save_app_settings() {
@@ -319,6 +323,10 @@ void App::save_app_settings() {
     file.set_bool("record_timed", record_timed_);
     file.set_int("record_duration_ms", std::llround(record_duration_s_ * 1000.0));
     file.set_int("step_us", step_us_);
+    file.set_bool("log_light", log_light_);
+    file.set_bool("log_temperature", log_temperature_);
+    file.set_int("light_interval_ms", std::llround(light_interval_s_ * 1000.0));
+    file.set_int("temperature_interval_ms", std::llround(temp_interval_s_ * 1000.0));
     std::string error;
     if (!file.save(app_data_dir() / "settings.ini", &error))
         log("Cannot save the settings: " + error, true);
@@ -455,8 +463,10 @@ void App::start_recording() {
         processed_recording_ = true;
     }
     record_start_   = std::chrono::steady_clock::now();
-    if (source_ == SourceKind::Camera)
+    if (source_ == SourceKind::Camera) {
         open_latency_log(path);
+        open_sensor_logs(path);
+    }
     last_recording_ = path;
     save_app_settings(); // the folder, the timed recording settings
     log(std::string("Recording ") + (record_mode_ == RecordMode::Raw ? "sensor stream" : "processed stream") + " to " +
@@ -473,6 +483,7 @@ void App::stop_recording() {
         processed_writer_.close();
     }
     close_latency_log();
+    close_sensor_logs();
     std::error_code ec;
     const auto size = std::filesystem::file_size(last_recording_, ec);
     log("Recording saved: " + to_utf8(last_recording_) + " (" + human_bytes(static_cast<double>(size)) + ")");
@@ -505,9 +516,68 @@ std::filesystem::path App::record_target() const {
 }
 
 void App::background_tick() {
+    poll_sensor_logs(); // also while the window is minimized
     if (record_timed_ && recording() && recording_elapsed_s() >= record_duration_s_) {
         log("Timed recording: stopped after " + format_time_us(static_cast<long long>(recording_elapsed_s() * 1e6)));
         stop_recording();
+    }
+}
+
+// ================================================================================================ sensor logs
+
+void App::open_sensor_logs(const std::filesystem::path &recording) {
+    close_sensor_logs();
+    std::string error;
+    if (log_light_) {
+        camera_.read_light(); // finds the light monitor register before the header names the source
+        const auto path = sensor_log_path(recording, ".lux");
+        if (!light_log_.open(path, "lux", camera_.light_source(), &error))
+            log("Cannot start the light log: " + error, true);
+    }
+    if (log_temperature_) {
+        const auto path = sensor_log_path(recording, ".temp");
+        if (!temp_log_.open(path, "temp", "OpenEB I_Monitoring::get_temperature()", &error))
+            log("Cannot start the temperature log: " + error, true);
+    }
+    light_next_ = temp_next_ = std::chrono::steady_clock::now();
+    poll_sensor_logs(true); // first samples at the start of the recording
+}
+
+void App::poll_sensor_logs(bool force) {
+    if (!light_log_.is_open() && !temp_log_.is_open())
+        return;
+    if (source_ != SourceKind::Camera || !camera_.is_open())
+        return;
+    const auto now     = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - record_start_).count();
+    auto every         = [](float s) {
+        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(std::max(0.05f, s)));
+    };
+    if (light_log_.is_open() && (force || now >= light_next_)) {
+        const auto s = camera_.read_light();
+        light_log_.write_light(LiveCamera::unix_us(), elapsed, camera_.last_camera_time(), s);
+        light_next_ = now + every(light_interval_s_);
+    }
+    if (temp_log_.is_open() && (force || now >= temp_next_)) {
+        const auto t = camera_.read_temperature();
+        temp_log_.write_temperature(LiveCamera::unix_us(), elapsed, camera_.last_camera_time(), t);
+        temp_next_ = now + every(temp_interval_s_);
+    }
+}
+
+void App::close_sensor_logs() {
+    if (light_log_.is_open() || temp_log_.is_open())
+        poll_sensor_logs(true); // last samples at the end of the recording
+    if (light_log_.is_open()) {
+        light_log_.close();
+        log("Light log saved: " + to_utf8(light_log_.path()) + " (" + std::to_string(light_log_.rows()) +
+            " samples)");
+    }
+    if (temp_log_.is_open()) {
+        temp_log_.close();
+        log("Temperature log saved: " + to_utf8(temp_log_.path()) + " (" + std::to_string(temp_log_.rows()) +
+            " samples)");
     }
 }
 

@@ -355,6 +355,40 @@ void App::section_recording() {
     help_marker("Timed recording: stops on its own after this duration (PC clock, checked every frame, also while "
                 "the window is minimized). Drag, or double click to type. Can be changed during a recording.");
 
+    // Sensor logs: files next to the recording, live camera only.
+    ImGui::BeginDisabled(recording());
+    bool changed = ImGui::Checkbox("Log light (.lux)", &log_light_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+    ImGui::BeginDisabled(!log_light_);
+    ImGui::DragFloat("##lightint", &light_interval_s_, 0.05f, 0.05f, 3600.f, "every %.2f s",
+                     ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::EndDisabled();
+    help_marker("Writes <recording>.lux next to the recording: the sensor's on-chip light monitor, read every "
+                "interval while recording a live camera (one USB register read, nothing changes on the sensor or in "
+                "the event stream). Columns: PC time, time since the start, last camera timestamp (to align with "
+                "the events), raw register, its counter (inversely proportional to the light) and the lux of "
+                "OpenEB's conversion, which assumes the sensor maker's light spectrum: under another light, use "
+                "1 / counter with a calibration. In dim light the monitor itself updates slowly (about 85 ms at "
+                "0.1 lux, 1 s at 0.01 lux).");
+    changed |= ImGui::Checkbox("Log temperature (.temp)", &log_temperature_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+    ImGui::BeginDisabled(!log_temperature_);
+    ImGui::DragFloat("##tempint", &temp_interval_s_, 0.1f, 0.05f, 3600.f, "every %.1f s",
+                     ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::EndDisabled();
+    help_marker("Writes <recording>.temp next to the recording: the sensor temperature (whole degrees Celsius, "
+                "OpenEB get_temperature) every interval while recording a live camera. The dark current and the "
+                "noise rise with it.");
+    ImGui::EndDisabled();
+    if (changed)
+        save_app_settings();
+    if (source_ != SourceKind::Camera && (log_light_ || log_temperature_))
+        ImGui::TextDisabled("Light and temperature logs: live camera only");
+
     const bool can_record =
         source_ == SourceKind::Camera ? camera_.is_running() : (source_ == SourceKind::File && mode == 1);
     if (!recording()) {

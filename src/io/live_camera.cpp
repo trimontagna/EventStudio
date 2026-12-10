@@ -6,7 +6,9 @@
 #include <metavision/hal/facilities/i_erc_module.h>
 #include <metavision/hal/facilities/i_event_trail_filter_module.h>
 #include <metavision/hal/facilities/i_hw_identification.h>
+#include <metavision/hal/facilities/i_hw_register.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
+#include <metavision/hal/facilities/i_monitoring.h>
 #include <metavision/hal/facilities/i_roi.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
 #include <metavision/hal/utils/device_config.h>
@@ -130,7 +132,9 @@ bool LiveCamera::open(const std::string &serial, EvtFormat format, std::string *
                 // end of the buffer (it advances with the time-high words even when no event is sent).
                 const timestamp now = wall_us();
                 bytes_meter_.add(static_cast<double>(size), now);
-                latency_.add(camera_->get_last_timestamp(), now, unix_us());
+                const timestamp cam = camera_->get_last_timestamp();
+                last_camera_ts_     = cam;
+                latency_.add(cam, now, unix_us());
             });
         try {
             camera_->ext_trigger().add_callback([this](const EventExtTrigger *b, const EventExtTrigger *e) {
@@ -153,6 +157,9 @@ bool LiveCamera::open(const std::string &serial, EvtFormat format, std::string *
         erc_out_meter_.reset();
         erc_counters_seen_ = false;
         latency_.reset();
+        last_camera_ts_ = 0;
+        light_probed_   = false;
+        light_register_.clear();
         return true;
     });
 }
@@ -491,6 +498,69 @@ void LiveCamera::stop_raw_recording() {
         camera_->stop_recording(raw_recording_path_);
     } catch (...) {}
     raw_recording_ = false;
+}
+
+// ------------------------------------------------------------------------------------------------ monitoring
+
+namespace {
+// Full names of the light monitor status register in OpenEB 5.2's register maps: the EVK3 / EVK4 (TzImx636,
+// root "PSEE/IMX636/"), then the EVK2-style boards (root "PSEE/" + "SENSOR_IF/<sensor>/").
+const char *const kLightRegisters[] = {"PSEE/IMX636/lifo_status", "PSEE/SENSOR_IF/IMX636/lifo_status",
+                                       "PSEE/GEN41/lifo_status", "PSEE/SENSOR_IF/GEN41/lifo_status"};
+} // namespace
+
+LightSample LiveCamera::read_light() {
+    LightSample s;
+    if (!camera_)
+        return s;
+    auto &device = camera_->get_device();
+    if (!light_probed_) {
+        light_probed_ = true;
+        if (auto *regs = device.get_facility<Metavision::I_HW_Register>()) {
+            for (const char *name : kLightRegisters) {
+                try {
+                    // A name outside this camera's register map reads as 0xFFFFFFFF (and OpenEB logs it once here).
+                    if (regs->read_register(name) != 0xFFFFFFFFu) {
+                        light_register_ = name;
+                        break;
+                    }
+                } catch (...) {}
+            }
+        }
+    }
+    try {
+        if (!light_register_.empty()) {
+            if (auto *regs = device.get_facility<Metavision::I_HW_Register>()) {
+                s.reg = regs->read_register(light_register_);
+                s.ok  = true;
+                return s;
+            }
+        }
+        if (auto *mon = device.get_facility<Metavision::I_Monitoring>()) {
+            s.hal_lux = mon->get_illumination();
+            s.ok      = s.hal_lux >= 0;
+        }
+    } catch (...) {}
+    return s;
+}
+
+std::string LiveCamera::light_source() const {
+    if (!light_register_.empty())
+        return "register " + light_register_ + " (I_HW_Register), raw counter";
+    return "OpenEB I_Monitoring::get_illumination() (whole lux; the light monitor register was not found)";
+}
+
+std::optional<int> LiveCamera::read_temperature() {
+    if (!camera_)
+        return std::nullopt;
+    try {
+        if (auto *mon = camera_->get_device().get_facility<Metavision::I_Monitoring>()) {
+            const int t = mon->get_temperature();
+            if (t != -1) // OpenEB returns -1 when the sensor ADC did not answer
+                return t;
+        }
+    } catch (...) {}
+    return std::nullopt;
 }
 
 // ------------------------------------------------------------------------------------------------ statistics

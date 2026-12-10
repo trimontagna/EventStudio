@@ -84,6 +84,24 @@ the terminal is left as it is and its prompt comes back when EventStudio closes;
 - *Raw sensor stream*: exact camera data (OpenEB `Camera::start_recording`), in the camera format.
 - *Processed stream*: what the preview shows (after the software filters), re-encoded in EVT 3.0 / 2.1 / 2.0 by
   EventStudio's own encoders. Also works while playing a file.
+- *Log light (.lux)* / *Log temperature (.temp)*, each with its interval (default 0.5 s and 5 s; kept between
+  sessions): while a live camera is recorded, `<recording>.lux` and `<recording>.temp` are written next to the
+  recording (see below).
+
+**Sensor logs** (`.lux`, `.temp`): text files, `#` comment lines describing the columns, then a CSV header and one
+row per sample. Every row has `pc_unix_time_us`, `pc_elapsed_us` (since the recording started) and
+`camera_time_us` (last camera timestamp decoded when the value was read, the time base of the events).
+- `.lux`: the sensor's on-chip light monitor (OpenEB calls it the "LIFO"; OpenEB switches it on when it opens an
+  IMX636 / Gen4.1 camera and it runs on its own). EventStudio reads its status register through `I_HW_Register`
+  (`PSEE/IMX636/lifo_status` on the EVK4): one USB control read per sample, nothing changes on the sensor or in the
+  event stream. Columns `register_value`, `valid` (bit 29), `lifo_counter` (bits 0-26, inversely proportional to the
+  light), `t` = counter / 100 and `lux_sensor` = 10^(3.5 − log10(0.37 t)) = 8546 / t, OpenEB's own conversion
+  (`get_illumination`). That lux assumes the light spectrum the sensor maker calibrated with; under another light
+  use 1 / counter (proportional to the photocurrent) with a calibration. In dim light the monitor itself updates
+  slowly (about 85 ms at 0.1 lux, 1 s at 0.01 lux). If the register cannot be reached, the file says so in its
+  `# Source` line and `lux_sensor` holds OpenEB's `get_illumination()` (whole lux only).
+- `.temp`: `temperature_c`, the sensor temperature in whole degrees Celsius (OpenEB `get_temperature`); empty when
+  the read failed.
 
 **Software filters** (applied to preview, processed recordings and exports), in this order:
 masks → activity → refractory → trail → polarity → ERC emulation.

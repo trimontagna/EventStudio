@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -17,6 +18,7 @@
 #include "core/latency_monitor.h"
 #include "core/mask_set.h"
 #include "core/rate_meter.h"
+#include "core/sensor_log.h"
 #include "core/types.h"
 
 namespace Metavision {
@@ -127,6 +129,15 @@ public:
     void stop_raw_recording();
     bool is_raw_recording() const { return raw_recording_; }
 
+    // Sensor monitoring (I_HW_Register / I_Monitoring), read from the calling thread (one USB control transfer each).
+    // Light: the raw on-chip light monitor register when it can be reached (see core/sensor_log.h), else OpenEB's
+    // get_illumination() (whole lux). light_source() says which, after the first read_light() of the camera.
+    LightSample read_light();
+    std::string light_source() const;
+    std::optional<int> read_temperature(); // degrees Celsius
+    // Last camera timestamp decoded (camera time base, us), updated with every received buffer.
+    timestamp last_camera_time() const { return last_camera_ts_; }
+
     // Statistics, wall clock based.
     double data_rate_bytes() const;     // bytes / s received from the camera
     double event_rate() const;          // CD events / s decoded
@@ -156,6 +167,10 @@ private:
     RateMeter bytes_meter_, events_meter_, erc_in_meter_, erc_out_meter_;
     LatencyMonitor latency_;
     std::atomic<bool> erc_counters_seen_{false};
+    std::atomic<timestamp> last_camera_ts_{0};
+    // Light monitor register name found for this camera ("" = none, use get_illumination); probed on first use.
+    bool light_probed_ = false;
+    std::string light_register_;
     mutable std::mutex error_mutex_;
     std::string runtime_error_;
 };
