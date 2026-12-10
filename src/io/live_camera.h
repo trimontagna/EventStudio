@@ -129,12 +129,16 @@ public:
     void stop_raw_recording();
     bool is_raw_recording() const { return raw_recording_; }
 
-    // Sensor monitoring (I_HW_Register / I_Monitoring), read from the calling thread (one USB control transfer each).
-    // Light: the raw on-chip light monitor register when it can be reached (see core/sensor_log.h), else OpenEB's
-    // get_illumination() (whole lux). light_source() says which, after the first read_light() of the camera.
+    // Sensor monitoring (I_HW_Register / I_Monitoring), read from the calling thread (a few USB control transfers).
+    // The raw registers (see core/sensor_log.h) are read when their prefix is found, else OpenEB's values only.
+    // light_source() / register_prefix() tell which, after the first read of the camera.
     LightSample read_light();
     std::string light_source() const;
-    std::optional<int> read_temperature(); // degrees Celsius
+    TemperatureSample read_temperature(); // OpenEB's whole degC + raw ADC status
+    // Biases (offsets and raw DAC codes) and the chip's dead-time measurement. The dead-time measurement writes the
+    // refractory_ctrl register (as OpenEB's get_pixel_dead_time does): call it at the start / end of a recording only.
+    SensorSnapshot read_snapshot();
+    const std::string &register_prefix(); // e.g. "PSEE/IMX636/", "" when not found
     // Last camera timestamp decoded (camera time base, us), updated with every received buffer.
     timestamp last_camera_time() const { return last_camera_ts_; }
 
@@ -168,9 +172,9 @@ private:
     LatencyMonitor latency_;
     std::atomic<bool> erc_counters_seen_{false};
     std::atomic<timestamp> last_camera_ts_{0};
-    // Light monitor register name found for this camera ("" = none, use get_illumination); probed on first use.
-    bool light_probed_ = false;
-    std::string light_register_;
+    // Register prefix of the sensor found for this camera ("" = none: OpenEB's values only); probed on first use.
+    bool prefix_probed_ = false;
+    std::string prefix_;
     mutable std::mutex error_mutex_;
     std::string runtime_error_;
 };

@@ -180,6 +180,7 @@ void App::open_camera_serial(const std::string &serial) {
     restore_camera_settings();
     masks_changed(false);
     apply_hardware_masks();
+    reset_sensor_monitor();
     log("Opened camera " + camera_.serial() + " (" + camera_.sensor() + ", " + std::to_string(width_) + "x" +
         std::to_string(height_) + ", " + camera_.format_string() + ")");
     start_camera();
@@ -311,6 +312,9 @@ void App::load_app_settings() {
     step_us_           = std::max<timestamp>(1, file.get_int("step_us", step_us_));
     log_light_         = file.get_bool("log_light", log_light_);
     log_temperature_   = file.get_bool("log_temperature", log_temperature_);
+    log_sensor_info_   = file.get_bool("log_sensor_info", log_sensor_info_);
+    monitor_light_       = file.get_bool("monitor_light", monitor_light_);
+    monitor_temperature_ = file.get_bool("monitor_temperature", monitor_temperature_);
     light_interval_s_  = std::max(0.05f, file.get_int("light_interval_ms", 500) / 1000.f);
     temp_interval_s_   = std::max(0.05f, file.get_int("temperature_interval_ms", 5'000) / 1000.f);
 }
@@ -325,6 +329,9 @@ void App::save_app_settings() {
     file.set_int("step_us", step_us_);
     file.set_bool("log_light", log_light_);
     file.set_bool("log_temperature", log_temperature_);
+    file.set_bool("log_sensor_info", log_sensor_info_);
+    file.set_bool("monitor_light", monitor_light_);
+    file.set_bool("monitor_temperature", monitor_temperature_);
     file.set_int("light_interval_ms", std::llround(light_interval_s_ * 1000.0));
     file.set_int("temperature_interval_ms", std::llround(temp_interval_s_ * 1000.0));
     std::string error;
@@ -531,22 +538,40 @@ void App::open_sensor_logs(const std::filesystem::path &recording) {
     if (log_light_) {
         camera_.read_light(); // finds the light monitor register before the header names the source
         const auto path = sensor_log_path(recording, ".lux");
-        if (!light_log_.open(path, "lux", camera_.light_source(), &error))
+        if (!light_log_.open(path, SensorLogFile::Kind::Light, camera_.light_source(), &error))
             log("Cannot start the light log: " + error, true);
     }
     if (log_temperature_) {
         const auto path = sensor_log_path(recording, ".temp");
-        if (!temp_log_.open(path, "temp", "OpenEB I_Monitoring::get_temperature()", &error))
+        const std::string prefix = camera_.register_prefix();
+        const std::string source = "OpenEB I_Monitoring::get_temperature()" +
+                                   (prefix.empty() ? std::string(" (ADC register not found)") :
+                                                     ", then register " + prefix + "adc_status (I_HW_Register)");
+        if (!temp_log_.open(path, SensorLogFile::Kind::Temperature, source, &error))
             log("Cannot start the temperature log: " + error, true);
+    }
+    if (log_sensor_info_) {
+        const auto path          = sensor_log_path(recording, ".sensor");
+        const std::string prefix = camera_.register_prefix();
+        const std::string source = "OpenEB I_LL_Biases and I_Monitoring::get_pixel_dead_time()" +
+                                   (prefix.empty() ? std::string(" (raw registers not found)") :
+                                                     ", raw registers " + prefix + "bias/<name> and " + prefix +
+                                                         "refractory_ctrl (I_HW_Register)");
+        if (!sensor_log_.open(path, SensorLogFile::Kind::Sensor, source, &error))
+            log("Cannot start the sensor info: " + error, true);
+        else
+            sensor_log_.write_snapshot("start", LiveCamera::unix_us(), camera_.last_camera_time(),
+                                       camera_.read_snapshot());
     }
     light_next_ = temp_next_ = std::chrono::steady_clock::now();
     poll_sensor_logs(true); // first samples at the start of the recording
 }
 
 void App::poll_sensor_logs(bool force) {
-    if (!light_log_.is_open() && !temp_log_.is_open())
-        return;
-    if (source_ != SourceKind::Camera || !camera_.is_open())
+    // Samples while a log is open (recording) or a live monitor is on, at the intervals set in Recording.
+    const bool light = light_log_.is_open() || monitor_light_;
+    const bool temp  = temp_log_.is_open() || monitor_temperature_;
+    if ((!light && !temp) || source_ != SourceKind::Camera || !camera_.is_open())
         return;
     const auto now     = std::chrono::steady_clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - record_start_).count();
@@ -554,16 +579,38 @@ void App::poll_sensor_logs(bool force) {
         return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(std::max(0.05f, s)));
     };
-    if (light_log_.is_open() && (force || now >= light_next_)) {
+    if (light && (force || now >= light_next_)) {
         const auto s = camera_.read_light();
-        light_log_.write_light(LiveCamera::unix_us(), elapsed, camera_.last_camera_time(), s);
+        light_log_.write_light(LiveCamera::unix_us(), elapsed, camera_.last_camera_time(), s); // no-op when closed
+        last_light_ = s;
+        if (s.reg) {
+            const auto r = decode_lifo_status(*s.reg);
+            if (r.valid)
+                light_history_.add(r.lux, LiveCamera::wall_us());
+        } else if (s.ok) {
+            light_history_.add(s.hal_lux, LiveCamera::wall_us());
+        }
         light_next_ = now + every(light_interval_s_);
     }
-    if (temp_log_.is_open() && (force || now >= temp_next_)) {
+    if (temp && (force || now >= temp_next_)) {
         const auto t = camera_.read_temperature();
         temp_log_.write_temperature(LiveCamera::unix_us(), elapsed, camera_.last_camera_time(), t);
+        last_temperature_ = t;
+        const auto a      = t.adc_reg ? decode_adc_temperature(*t.adc_reg) : AdcTemperature{};
+        if (a.valid)
+            temperature_history_.add(a.celsius, LiveCamera::wall_us());
+        else if (t.hal_celsius)
+            temperature_history_.add(*t.hal_celsius, LiveCamera::wall_us());
         temp_next_ = now + every(temp_interval_s_);
     }
+}
+
+void App::reset_sensor_monitor() {
+    light_history_.reset();
+    temperature_history_.reset();
+    last_light_       = LightSample{};
+    last_temperature_ = TemperatureSample{};
+    light_next_ = temp_next_ = std::chrono::steady_clock::now();
 }
 
 void App::close_sensor_logs() {
@@ -573,6 +620,13 @@ void App::close_sensor_logs() {
         light_log_.close();
         log("Light log saved: " + to_utf8(light_log_.path()) + " (" + std::to_string(light_log_.rows()) +
             " samples)");
+    }
+    if (sensor_log_.is_open()) {
+        if (source_ == SourceKind::Camera && camera_.is_open())
+            sensor_log_.write_snapshot("end", LiveCamera::unix_us(), camera_.last_camera_time(),
+                                       camera_.read_snapshot());
+        sensor_log_.close();
+        log("Sensor info saved: " + to_utf8(sensor_log_.path()));
     }
     if (temp_log_.is_open()) {
         temp_log_.close();

@@ -158,8 +158,8 @@ bool LiveCamera::open(const std::string &serial, EvtFormat format, std::string *
         erc_counters_seen_ = false;
         latency_.reset();
         last_camera_ts_ = 0;
-        light_probed_   = false;
-        light_register_.clear();
+        prefix_probed_  = false;
+        prefix_.clear();
         return true;
     });
 }
@@ -503,39 +503,48 @@ void LiveCamera::stop_raw_recording() {
 // ------------------------------------------------------------------------------------------------ monitoring
 
 namespace {
-// Full names of the light monitor status register in OpenEB 5.2's register maps: the EVK3 / EVK4 (TzImx636,
-// root "PSEE/IMX636/"), then the EVK2-style boards (root "PSEE/" + "SENSOR_IF/<sensor>/").
-const char *const kLightRegisters[] = {"PSEE/IMX636/lifo_status", "PSEE/SENSOR_IF/IMX636/lifo_status",
-                                       "PSEE/GEN41/lifo_status", "PSEE/SENSOR_IF/GEN41/lifo_status"};
+// Sensor register prefixes in OpenEB 5.2's register maps: the EVK3 / EVK4 (TzImx636, root "PSEE/IMX636/"), then the
+// EVK2-style boards (root "PSEE/" + "SENSOR_IF/<sensor>/").
+const char *const kSensorPrefixes[] = {"PSEE/IMX636/", "PSEE/SENSOR_IF/IMX636/", "PSEE/GEN41/", "PSEE/SENSOR_IF/GEN41/"};
+
+std::optional<uint32_t> read_reg(Metavision::Device &device, const std::string &name) {
+    try {
+        if (auto *regs = device.get_facility<Metavision::I_HW_Register>()) {
+            const uint32_t v = regs->read_register(name);
+            if (v != 0xFFFFFFFFu) // a name outside this camera's register map
+                return v;
+        }
+    } catch (...) {}
+    return std::nullopt;
+}
 } // namespace
+
+const std::string &LiveCamera::register_prefix() {
+    if (!prefix_probed_ && camera_) {
+        prefix_probed_ = true;
+        for (const char *p : kSensorPrefixes) {
+            // OpenEB logs one error line for each name it cannot find here.
+            if (read_reg(camera_->get_device(), std::string(p) + "lifo_status")) {
+                prefix_ = p;
+                break;
+            }
+        }
+    }
+    return prefix_;
+}
 
 LightSample LiveCamera::read_light() {
     LightSample s;
     if (!camera_)
         return s;
     auto &device = camera_->get_device();
-    if (!light_probed_) {
-        light_probed_ = true;
-        if (auto *regs = device.get_facility<Metavision::I_HW_Register>()) {
-            for (const char *name : kLightRegisters) {
-                try {
-                    // A name outside this camera's register map reads as 0xFFFFFFFF (and OpenEB logs it once here).
-                    if (regs->read_register(name) != 0xFFFFFFFFu) {
-                        light_register_ = name;
-                        break;
-                    }
-                } catch (...) {}
-            }
-        }
+    if (!register_prefix().empty()) {
+        s.reg = read_reg(device, prefix_ + "lifo_status");
+        s.ok  = s.reg.has_value();
+        if (s.ok)
+            return s;
     }
     try {
-        if (!light_register_.empty()) {
-            if (auto *regs = device.get_facility<Metavision::I_HW_Register>()) {
-                s.reg = regs->read_register(light_register_);
-                s.ok  = true;
-                return s;
-            }
-        }
         if (auto *mon = device.get_facility<Metavision::I_Monitoring>()) {
             s.hal_lux = mon->get_illumination();
             s.ok      = s.hal_lux >= 0;
@@ -545,22 +554,50 @@ LightSample LiveCamera::read_light() {
 }
 
 std::string LiveCamera::light_source() const {
-    if (!light_register_.empty())
-        return "register " + light_register_ + " (I_HW_Register), raw counter";
+    if (!prefix_.empty())
+        return "register " + prefix_ + "lifo_status (I_HW_Register), raw counter";
     return "OpenEB I_Monitoring::get_illumination() (whole lux; the light monitor register was not found)";
 }
 
-std::optional<int> LiveCamera::read_temperature() {
+TemperatureSample LiveCamera::read_temperature() {
+    TemperatureSample s;
     if (!camera_)
-        return std::nullopt;
+        return s;
+    auto &device = camera_->get_device();
     try {
-        if (auto *mon = camera_->get_device().get_facility<Metavision::I_Monitoring>()) {
-            const int t = mon->get_temperature();
-            if (t != -1) // OpenEB returns -1 when the sensor ADC did not answer
-                return t;
+        if (auto *mon = device.get_facility<Metavision::I_Monitoring>()) {
+            const int t = mon->get_temperature(); // runs one ADC conversion
+            if (t != -1)                          // OpenEB returns -1 when the ADC did not answer
+                s.hal_celsius = t;
         }
     } catch (...) {}
-    return std::nullopt;
+    if (!register_prefix().empty())
+        s.adc_reg = read_reg(device, prefix_ + "adc_status"); // the conversion just made
+    return s;
+}
+
+SensorSnapshot LiveCamera::read_snapshot() {
+    SensorSnapshot s;
+    if (!camera_)
+        return s;
+    auto &device = camera_->get_device();
+    const bool regs = !register_prefix().empty();
+    for (const auto &b : biases()) {
+        BiasCode c;
+        c.name   = b.name;
+        c.offset = b.value;
+        if (regs)
+            c.reg = read_reg(device, prefix_ + "bias/" + b.name);
+        s.biases.push_back(c);
+    }
+    try {
+        if (auto *mon = device.get_facility<Metavision::I_Monitoring>()) {
+            s.dead_time_hal_us = mon->get_pixel_dead_time();
+            if (regs)
+                s.refractory_reg = read_reg(device, prefix_ + "refractory_ctrl");
+        }
+    } catch (...) {} // OpenEB throws when the measurement does not complete
+    return s;
 }
 
 // ------------------------------------------------------------------------------------------------ statistics

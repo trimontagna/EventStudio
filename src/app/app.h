@@ -21,6 +21,7 @@
 #include "core/rate_history.h"
 #include "core/rate_meter.h"
 #include "core/sensor_log.h"
+#include "core/value_history.h"
 #include "core/raw_file_writer.h"
 #include "core/slider_detent.h"
 #include "io/file_player.h"
@@ -79,10 +80,11 @@ private:
     double recording_elapsed_s() const;
     std::filesystem::path record_target() const; // folder / name.raw, before making it unique
 
-    // ---- sensor logs while recording a camera (app.cpp): <recording>.lux, <recording>.temp
+    // ---- sensor logs while recording a camera (app.cpp): <recording>.lux, .temp, .sensor
     void open_sensor_logs(const std::filesystem::path &recording);
     void poll_sensor_logs(bool force = false); // samples when the interval is due (force: now)
     void close_sensor_logs();
+    void reset_sensor_monitor(); // new camera: empty graphs
 
     // ---- camera -> PC delay (app.cpp)
     void poll_latency();                 // every frame: delay warning, CSV log while recording
@@ -124,6 +126,7 @@ private:
     void section_source();
     void section_latency();
     void section_event_rate();
+    void section_sensor_monitor(); // live light and temperature graphs (camera)
     void section_playback();
     void section_recording();
     void section_biases();
@@ -203,9 +206,16 @@ private:
     // Sensor logs (live camera only), kept between sessions.
     bool log_light_          = false;
     bool log_temperature_    = false;
+    bool log_sensor_info_    = false; // .sensor: bias codes and the chip's dead time at the start and the end
     float light_interval_s_  = 0.5f;
     float temp_interval_s_   = 5.f;
-    SensorLogFile light_log_, temp_log_;
+    SensorLogFile light_log_, temp_log_, sensor_log_;
+    // Live monitor (Source panel), kept between sessions: samples at the same intervals as the logs.
+    bool monitor_light_       = false;
+    bool monitor_temperature_ = false;
+    ValueHistory light_history_{600'000'000}, temperature_history_{600'000'000}; // last 10 min, PC clock
+    LightSample last_light_;
+    TemperatureSample last_temperature_;
     std::chrono::steady_clock::time_point light_next_, temp_next_;
 
     // ---- settings kept between sessions

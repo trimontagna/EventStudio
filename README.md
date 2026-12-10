@@ -85,23 +85,36 @@ the terminal is left as it is and its prompt comes back when EventStudio closes;
 - *Processed stream*: what the preview shows (after the software filters), re-encoded in EVT 3.0 / 2.1 / 2.0 by
   EventStudio's own encoders. Also works while playing a file.
 - *Log light (.lux)* / *Log temperature (.temp)*, each with its interval (default 0.5 s and 5 s; kept between
-  sessions): while a live camera is recorded, `<recording>.lux` and `<recording>.temp` are written next to the
-  recording (see below).
+  sessions), and *Sensor info (.sensor)*: while a live camera is recorded, `<recording>.lux`, `<recording>.temp`
+  and `<recording>.sensor` are written next to the recording (see below).
 
-**Sensor logs** (`.lux`, `.temp`): text files, `#` comment lines describing the columns, then a CSV header and one
+**Sensor light and temperature** (Source panel, live camera): *Light* / *Temperature* show the current value and a
+graph of the last 10 min, sampled at the intervals set in Recording (also while not recording, and with the stream
+stopped). The light is shown in OpenEB's lux with the monitor's cycle time `t`; the temperature from the raw ADC
+code (0.19 °C steps).
+
+**Sensor logs** (`.lux`, `.temp`, `.sensor`): text files, `#` comment lines describing the columns, then a CSV header and one
 row per sample. Every row has `pc_unix_time_us`, `pc_elapsed_us` (since the recording started) and
 `camera_time_us` (last camera timestamp decoded when the value was read, the time base of the events).
 - `.lux`: the sensor's on-chip light monitor (OpenEB calls it the "LIFO"; OpenEB switches it on when it opens an
   IMX636 / Gen4.1 camera and it runs on its own). EventStudio reads its status register through `I_HW_Register`
   (`PSEE/IMX636/lifo_status` on the EVK4): one USB control read per sample, nothing changes on the sensor or in the
-  event stream. Columns `register_value`, `valid` (bit 29), `lifo_counter` (bits 0-26, inversely proportional to the
-  light), `t` = counter / 100 and `lux_sensor` = 10^(3.5 − log10(0.37 t)) = 8546 / t, OpenEB's own conversion
+  event stream. Columns `register_value`, `valid` (bit 29), `lifo_counter` (bits 0-28, the cycle time in 100 MHz
+  ticks, inversely proportional to the light; OpenEB keeps bits 0-26 only, which wraps below about 6.4 mlx), `t` = counter / 100 and `lux_sensor` = 10^(3.5 − log10(0.37 t)) = 8546 / t, OpenEB's own conversion
   (`get_illumination`). That lux assumes the light spectrum the sensor maker calibrated with; under another light
   use 1 / counter (proportional to the photocurrent) with a calibration. In dim light the monitor itself updates
   slowly (about 85 ms at 0.1 lux, 1 s at 0.01 lux). If the register cannot be reached, the file says so in its
   `# Source` line and `lux_sensor` holds OpenEB's `get_illumination()` (whole lux only).
-- `.temp`: `temperature_c`, the sensor temperature in whole degrees Celsius (OpenEB `get_temperature`); empty when
-  the read failed.
+- `.temp`: `temperature_c`, the sensor temperature in whole degrees Celsius (OpenEB `get_temperature`, empty when
+  the read failed), then `adc_status` (raw register read right after), `adc_code` (bits 0-9) and
+  `temperature_adc_c` = 0.190 × code − 56 (OpenEB's formula, steps of 0.19 °C).
+- `.sensor`: read at the start and at the end of the recording. One row per bias: `offset` (as OpenEB reports it
+  and `.bias` files store it), `register_value` (raw `bias/<name>`), `raw_code` (its 8-bit DAC code) and
+  `factory_code` = raw code − offset, this camera's code for offset 0 (offsets are relative to it, so the same offset
+  is not the same current on two cameras). One `pixel_dead_time` row: the dead time the chip measures itself for the
+  current `bias_refr` (OpenEB `get_pixel_dead_time`, presumably a replica circuit), in whole µs (`value`) and from
+  the raw counter (`value_fine_us` = counter / 200). It switches the chip's dead-time measurement on, which is why it
+  is only read at the start and the end.
 
 **Software filters** (applied to preview, processed recordings and exports), in this order:
 masks → activity → refractory → trail → polarity → ERC emulation.

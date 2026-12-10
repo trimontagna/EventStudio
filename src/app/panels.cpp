@@ -142,6 +142,7 @@ void App::section_source() {
     if (camera_open) {
         section_latency();
         section_event_rate();
+        section_sensor_monitor();
     }
 
     ImGui::SeparatorText("Recording file");
@@ -273,6 +274,67 @@ void App::section_event_rate() {
         dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + 5.f, hi.x), y), IM_COL32(255, 200, 80, 220), 1.5f);
 }
 
+namespace {
+// One live graph of a sensor value, min-max scaled (a small floor keeps a steady value readable).
+void plot_values(const char *id, const std::vector<float> &v, double lo, double hi, double min_span,
+                 const char *overlay) {
+    double mid = 0.5 * (lo + hi), half = std::max(0.5 * (hi - lo), 0.5 * min_span) * 1.1;
+    ImGui::PlotLines(id, v.data(), static_cast<int>(v.size()), 0, overlay, static_cast<float>(mid - half),
+                     static_cast<float>(mid + half), ImVec2(-1, 50));
+}
+} // namespace
+
+void App::section_sensor_monitor() {
+    bool changed = false;
+    ImGui::SeparatorText("Sensor light and temperature");
+    changed |= ImGui::Checkbox("Light##mon", &monitor_light_);
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Temperature##mon", &monitor_temperature_);
+    help_marker("Live graphs of the sensor's on-chip light monitor and temperature, sampled at the intervals set in "
+                "Recording (Log light / Log temperature), over the last 10 min (PC clock). One USB register read per "
+                "sample; nothing changes on the sensor or in the event stream. The light is OpenEB's lux, which "
+                "assumes the sensor maker's light spectrum (under another light the counter t, inversely "
+                "proportional to the photocurrent, is what to compare); it also reads with the stream stopped.");
+    if (changed)
+        save_app_settings();
+    const timestamp now = LiveCamera::wall_us();
+    char overlay[96];
+    if (monitor_light_) {
+        double lo = 0, hi = 0;
+        if (last_light_.reg) {
+            const auto r = decode_lifo_status(*last_light_.reg);
+            if (r.valid)
+                ImGui::Text("Light %.4g lux (sensor)  |  t %.1f us", r.lux, r.t);
+            else
+                ImGui::TextDisabled("Light: no valid reading (register 0x%08X)", *last_light_.reg);
+        } else if (last_light_.ok) {
+            ImGui::Text("Light %d lux (OpenEB, whole lux)", last_light_.hal_lux);
+        } else {
+            ImGui::TextDisabled("Light: waiting for the first sample");
+        }
+        if (light_history_.range(now, lo, hi)) {
+            std::snprintf(overlay, sizeof(overlay), "last %.0f min, %.3g - %.3g lux",
+                          light_history_.history_window_us() / 60e6, lo, hi);
+            plot_values("##light_history", light_history_.values(now), lo, hi, 1e-3 + 0.02 * std::abs(hi), overlay);
+        }
+    }
+    if (monitor_temperature_) {
+        double lo = 0, hi = 0;
+        const auto a = last_temperature_.adc_reg ? decode_adc_temperature(*last_temperature_.adc_reg) : AdcTemperature{};
+        if (a.valid)
+            ImGui::Text("Temperature %.2f C  (ADC code %u)", a.celsius, a.code);
+        else if (last_temperature_.hal_celsius)
+            ImGui::Text("Temperature %d C (OpenEB, whole degrees)", *last_temperature_.hal_celsius);
+        else
+            ImGui::TextDisabled("Temperature: waiting for the first sample");
+        if (temperature_history_.range(now, lo, hi)) {
+            std::snprintf(overlay, sizeof(overlay), "last %.0f min, %.2f - %.2f C",
+                          temperature_history_.history_window_us() / 60e6, lo, hi);
+            plot_values("##temp_history", temperature_history_.values(now), lo, hi, 1.0, overlay);
+        }
+    }
+}
+
 void App::section_playback() {
     static const float speeds[]      = {0.01f, 0.1f, 0.25f, 0.5f, 1.f, 2.f, 5.f, 10.f, 0.f};
     static const char *speed_names[] = {"0.01x", "0.1x", "0.25x", "0.5x", "1x (real time)", "2x", "5x", "10x",
@@ -360,7 +422,7 @@ void App::section_recording() {
     bool changed = ImGui::Checkbox("Log light (.lux)", &log_light_);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
-    ImGui::BeginDisabled(!log_light_);
+    ImGui::BeginDisabled(!log_light_ && !monitor_light_);
     ImGui::DragFloat("##lightint", &light_interval_s_, 0.05f, 0.05f, 3600.f, "every %.2f s",
                      ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::IsItemDeactivatedAfterEdit();
@@ -375,19 +437,25 @@ void App::section_recording() {
     changed |= ImGui::Checkbox("Log temperature (.temp)", &log_temperature_);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
-    ImGui::BeginDisabled(!log_temperature_);
+    ImGui::BeginDisabled(!log_temperature_ && !monitor_temperature_);
     ImGui::DragFloat("##tempint", &temp_interval_s_, 0.1f, 0.05f, 3600.f, "every %.1f s",
                      ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::IsItemDeactivatedAfterEdit();
     ImGui::EndDisabled();
-    help_marker("Writes <recording>.temp next to the recording: the sensor temperature (whole degrees Celsius, "
-                "OpenEB get_temperature) every interval while recording a live camera. The dark current and the "
-                "noise rise with it.");
+    help_marker("Writes <recording>.temp next to the recording: the sensor temperature every interval while "
+                "recording a live camera, as OpenEB returns it (whole degrees Celsius) and from the raw ADC code "
+                "(steps of 0.19 degC). The dark current and the noise rise with it.");
+    changed |= ImGui::Checkbox("Sensor info (.sensor)", &log_sensor_info_);
+    help_marker("Writes <recording>.sensor next to the recording, read at its start and at its end: every bias as "
+                "an offset (as in .bias files), its raw DAC code and this camera's factory code (offsets are relative "
+                "to it, so the same offset is not the same current on two cameras), and the pixel dead time the chip "
+                "measures itself for the current bias_refr (OpenEB get_pixel_dead_time; it switches the chip's "
+                "dead-time measurement on, so it is only read at the start and the end).");
     ImGui::EndDisabled();
     if (changed)
         save_app_settings();
-    if (source_ != SourceKind::Camera && (log_light_ || log_temperature_))
-        ImGui::TextDisabled("Light and temperature logs: live camera only");
+    if (source_ != SourceKind::Camera && (log_light_ || log_temperature_ || log_sensor_info_))
+        ImGui::TextDisabled("Light, temperature and sensor logs: live camera only");
 
     const bool can_record =
         source_ == SourceKind::Camera ? camera_.is_running() : (source_ == SourceKind::File && mode == 1);
